@@ -46,7 +46,11 @@
         </nav>
 
         <div class="topbar-actions">
-          <button type="button" class="icon-pill" id="btn-cloud-sync" title="Cài đặt đồng bộ Supabase cho GitHub Pages">
+          <button type="button" class="icon-pill" id="btn-gmail-auth" title="Đăng nhập / Xác minh Gmail để mời bạn bè đi sự kiện">
+            <span id="gmail-icon">📧</span>
+            <span id="gmail-label" class="hide-sm">Đăng nhập Gmail</span>
+          </button>
+          <button type="button" class="icon-pill" id="btn-cloud-sync" title="Cài đặt đồng bộ Supabase">
             <span id="cloud-dot" class="status-dot"></span>
             <span id="cloud-label" class="hide-sm">Đang kết nối...</span>
           </button>
@@ -238,9 +242,12 @@
           <label for="evt-notes">Ghi chú thêm</label>
           <textarea id="evt-notes" rows="2" placeholder="Mang theo laptop, tài liệu..."></textarea>
         </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close="modal-event">Hủy</button>
-          <button type="submit" class="btn btn-primary" id="btn-save-event">Lưu lịch nhắc</button>
+        <div class="modal-footer modal-footer-between">
+          <button type="button" class="btn btn-soft hidden" id="btn-modal-invite-event">💌 Mời bạn bè đi cùng</button>
+          <div class="inline-actions">
+            <button type="button" class="btn btn-secondary" data-close="modal-event">Hủy</button>
+            <button type="submit" class="btn btn-primary" id="btn-save-event">Lưu lịch nhắc</button>
+          </div>
         </div>
       </form>
     </div>
@@ -434,6 +441,34 @@
           3. Push lên GitHub Pages là dùng miễn phí 24/7!
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Gmail Auth & Verification -->
+  <div id="modal-auth" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-auth-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-auth-title">📧 Xác minh Gmail của bạn</h3>
+          <p class="modal-sub">Mỗi bên cần xác minh Gmail để tạo lời mời hoặc xác nhận đi cùng sự kiện</p>
+        </div>
+        <button type="button" class="modal-close" data-close="modal-auth" aria-label="Đóng">✕</button>
+      </div>
+      <div id="modal-auth-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Event Invite & Verified RSVP Manager -->
+  <div id="modal-invite" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-invite-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-invite-title">💌 Mời bạn bè đi cùng sự kiện</h3>
+          <p class="modal-sub">Gửi link mời — cả người mời và bạn bè đều xác minh Gmail để xác nhận tham gia</p>
+        </div>
+        <button type="button" class="modal-close" data-close="modal-invite" aria-label="Đóng">✕</button>
+      </div>
+      <div id="modal-invite-body" class="modal-body"></div>
     </div>
   </div>
 
