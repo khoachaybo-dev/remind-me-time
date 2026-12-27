@@ -19,6 +19,8 @@
     supabaseCfg: "rmt_supabase_cfg_v1",
     localDb: "rmt_browser_db_v1",
     friendName: "rmt_friend_name",
+    authSession: "rmt_sb_auth_v1",
+    postAuthReturn: "rmt_post_auth_return",
   };
 
   function randomHex(len = 8) {
@@ -88,6 +90,13 @@
     friendNote: "",
     friendAvail: {},
     friendSubmitted: false,
+    auth: null, // { access_token, refresh_token, expires_at, user: { id, email, name, avatar } }
+    otpPendingEmail: "",
+    eventInvites: new Map(), // event_id -> { invite, rsvps }
+    activeInviteEventId: null,
+    publicEventInvite: null, // { invite, rsvps }
+    rsvpDraftStatus: "going",
+    rsvpSubmitted: false,
     shownReminderIds: new Set(),
     activeReminders: new Map(),
   };
@@ -480,16 +489,251 @@
     return data;
   }
 
-  async function sbFetch(path, { method = "GET", body = null, prefer = null, cfg = null } = {}) {
+  // ---------- Supabase Gmail Auth Manager (Google OAuth + 6-digit Gmail OTP) ----------
+  const Auth = {
+    extractUser(rawUser) {
+      if (!rawUser || !rawUser.id || !rawUser.email) return null;
+      const meta = rawUser.user_metadata || {};
+      const name = meta.full_name || meta.name || rawUser.email.split("@")[0];
+      const avatar = meta.avatar_url || meta.picture || "";
+      return { id: rawUser.id, email: rawUser.email, name, avatar };
+    },
+
+    saveSession(session) {
+      if (!session || !session.access_token || !session.user) {
+        this.clearSession();
+        return null;
+      }
+      const user = session.user.email ? this.extractUser(session.user) || session.user : null;
+      if (!user) return null;
+      const expiresAt =
+        session.expires_at ||
+        Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600);
+      const clean = {
+        access_token: session.access_token,
+        refresh_token: session.refresh_token || "",
+        expires_at: expiresAt,
+        user,
+      };
+      state.auth = clean;
+      localStorage.setItem(LS_KEYS.authSession, JSON.stringify(clean));
+      return clean;
+    },
+
+    clearSession() {
+      state.auth = null;
+      localStorage.removeItem(LS_KEYS.authSession);
+    },
+
+    loadSavedSession() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(LS_KEYS.authSession) || "null");
+        if (raw && raw.access_token && raw.user && raw.user.email) {
+          state.auth = raw;
+          return raw;
+        }
+      } catch {
+        // ignore
+      }
+      return null;
+    },
+
+    async fetchUser(accessToken) {
+      const { supabaseUrl, supabaseAnonKey } = getSupabaseConfig();
+      const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
+        headers: {
+          apikey: supabaseAnonKey,
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      if (!res.ok) throw new Error("Phiên đăng nhập Gmail đã hết hạn");
+      const raw = await res.json();
+      return this.extractUser(raw);
+    },
+
+    async refreshIfNeeded(force = false) {
+      if (!state.auth || !state.auth.refresh_token) return state.auth;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!force && state.auth.expires_at && state.auth.expires_at - nowSec > 120) {
+        return state.auth;
+      }
+      const { supabaseUrl, supabaseAnonKey } = getSupabaseConfig();
+      if (!supabaseUrl || !supabaseAnonKey) return state.auth;
+      try {
+        const res = await fetch(`${supabaseUrl}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST",
+          headers: {
+            apikey: supabaseAnonKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ refresh_token: state.auth.refresh_token }),
+        });
+        if (!res.ok) {
+          this.clearSession();
+          return null;
+        }
+        const data = await res.json();
+        return this.saveSession(data);
+      } catch {
+        return state.auth;
+      }
+    },
+
+    async initFromUrlAndStorage() {
+      this.loadSavedSession();
+
+      // Capture OAuth / Magic Link callback from URL hash (#access_token=...)
+      if (window.location.hash && window.location.hash.includes("access_token=")) {
+        const hp = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+        const accessToken = hp.get("access_token");
+        const refreshToken = hp.get("refresh_token") || "";
+        const expiresIn = Number(hp.get("expires_in") || 3600);
+        if (accessToken) {
+          try {
+            const user = await this.fetchUser(accessToken);
+            if (user) {
+              this.saveSession({
+                access_token: accessToken,
+                refresh_token: refreshToken,
+                expires_in: expiresIn,
+                user,
+              });
+              showToast(`✅ Đã xác minh Gmail: ${user.email}`);
+            }
+          } catch (err) {
+            showToast(err.message);
+          }
+        }
+        // Clean hash and restore pre-auth invite URL if Supabase redirected to root
+        const cleanUrl = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+        history.replaceState({}, "", cleanUrl);
+        const returnUrl = localStorage.getItem(LS_KEYS.postAuthReturn);
+        if (returnUrl) {
+          localStorage.removeItem(LS_KEYS.postAuthReturn);
+          try {
+            const parsedRet = new URL(returnUrl);
+            if (parsedRet.origin === window.location.origin && parsedRet.search !== window.location.search) {
+              history.replaceState({}, "", parsedRet.pathname + parsedRet.search);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } else if (state.auth) {
+        await this.refreshIfNeeded(false);
+      }
+    },
+
+    startGoogleLogin() {
+      const { supabaseUrl } = getSupabaseConfig();
+      if (!supabaseUrl) {
+        showToast("Cần kết nối Supabase Cloud để đăng nhập Google/Gmail");
+        return;
+      }
+      localStorage.setItem(LS_KEYS.postAuthReturn, window.location.href);
+      const redirectTo = encodeURIComponent(window.location.href);
+      window.location.href = `${supabaseUrl}/auth/v1/authorize?provider=google&redirect_to=${redirectTo}`;
+    },
+
+    isValidGmail(email) {
+      return /^[^\s@]+@(gmail\.com|googlemail\.com)$/i.test((email || "").trim());
+    },
+
+    async sendGmailOtp(email) {
+      const clean = (email || "").trim().toLowerCase();
+      if (!this.isValidGmail(clean)) {
+        throw new Error("Vui lòng nhập đúng địa chỉ Gmail (đuôi @gmail.com)");
+      }
+      const { supabaseUrl, supabaseAnonKey } = getSupabaseConfig();
+      if (!supabaseUrl || !supabaseAnonKey) {
+        throw new Error("Cần kết nối Supabase Cloud để xác minh Gmail");
+      }
+      localStorage.setItem(LS_KEYS.postAuthReturn, window.location.href);
+      const res = await fetch(`${supabaseUrl}/auth/v1/otp`, {
+        method: "POST",
+        headers: {
+          apikey: supabaseAnonKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email: clean,
+          create_user: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.msg || data.error_description || data.message || "Không gửi được mã xác minh về Gmail");
+      }
+      state.otpPendingEmail = clean;
+      return clean;
+    },
+
+    async verifyGmailOtp(email, code) {
+      const cleanEmail = (email || "").trim().toLowerCase();
+      const cleanCode = (code || "").trim().replace(/\s+/g, "");
+      if (!cleanEmail || cleanCode.length < 6) {
+        throw new Error("Vui lòng nhập đủ mã xác minh 6 số gửi về Gmail");
+      }
+      const { supabaseUrl, supabaseAnonKey } = getSupabaseConfig();
+      const tryVerify = async (type) => {
+        const res = await fetch(`${supabaseUrl}/auth/v1/verify`, {
+          method: "POST",
+          headers: {
+            apikey: supabaseAnonKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ email: cleanEmail, token: cleanCode, type }),
+        });
+        const data = await res.json().catch(() => ({}));
+        return { ok: res.ok, data };
+      };
+
+      let result = await tryVerify("email");
+      if (!result.ok) {
+        result = await tryVerify("magiclink");
+      }
+      if (!result.ok) {
+        throw new Error(result.data.msg || result.data.error_description || "Mã xác minh không đúng hoặc đã hết hạn");
+      }
+      state.otpPendingEmail = "";
+      return this.saveSession(result.data);
+    },
+
+    async signOut() {
+      const { supabaseUrl, supabaseAnonKey } = getSupabaseConfig();
+      if (state.auth && state.auth.access_token && supabaseUrl && supabaseAnonKey) {
+        try {
+          await fetch(`${supabaseUrl}/auth/v1/logout`, {
+            method: "POST",
+            headers: {
+              apikey: supabaseAnonKey,
+              Authorization: `Bearer ${state.auth.access_token}`,
+            },
+          });
+        } catch {
+          // ignore
+        }
+      }
+      this.clearSession();
+      state.otpPendingEmail = "";
+    },
+  };
+
+  async function sbFetch(path, { method = "GET", body = null, prefer = null, cfg = null, useAuth = false, _retried = false } = {}) {
     const { supabaseUrl, supabaseAnonKey } = cfg || getSupabaseConfig();
     if (!supabaseUrl || !supabaseAnonKey) {
       throw new Error("Chưa cấu hình Supabase URL & Anon Key");
+    }
+    if (useAuth && state.auth) {
+      await Auth.refreshIfNeeded(false);
     }
     const headers = {
       apikey: supabaseAnonKey,
       "Content-Type": "application/json",
     };
-    if (supabaseAnonKey.startsWith("eyJ")) {
+    if (state.auth && state.auth.access_token) {
+      headers.Authorization = `Bearer ${state.auth.access_token}`;
+    } else if (supabaseAnonKey.startsWith("eyJ")) {
       headers.Authorization = `Bearer ${supabaseAnonKey}`;
     }
     if (prefer) headers.Prefer = prefer;
@@ -498,6 +742,12 @@
       headers,
       body: body !== null ? JSON.stringify(body) : undefined,
     });
+    if (res.status === 401 && state.auth && state.auth.refresh_token && !_retried) {
+      const refreshed = await Auth.refreshIfNeeded(true);
+      if (refreshed) {
+        return sbFetch(path, { method, body, prefer, cfg, useAuth, _retried: true });
+      }
+    }
     if (res.status === 204) return null;
     const text = await res.text();
     const data = text ? JSON.parse(text) : null;
@@ -591,7 +841,25 @@
             true
           )
         );
-        return { profile: loadLocalProfile(), events: events || [], polls: fullPolls };
+
+        // Also fetch Event Invites & verified Gmail RSVPs for this workspace
+        let eventInvites = [];
+        try {
+          const invites = await sbFetch(`rmt_event_invites?workspace_id=eq.${ws}&order=created_at.desc`);
+          let rsvps = [];
+          if (invites && invites.length) {
+            const codeFilter = invites.map((inv) => `"${inv.invite_code.replace(/"/g, "")}"`).join(",");
+            rsvps = await sbFetch(`rmt_event_rsvps?invite_code=in.(${encodeURIComponent(codeFilter)})&order=updated_at.desc`);
+          }
+          eventInvites = (invites || []).map((inv) => ({
+            invite: inv,
+            rsvps: (rsvps || []).filter((r) => r.invite_code === inv.invite_code),
+          }));
+        } catch {
+          eventInvites = [];
+        }
+
+        return { profile: loadLocalProfile(), events: events || [], polls: fullPolls, eventInvites };
       }
 
       // browser_local mode
@@ -967,6 +1235,115 @@
         writeBrowserDb(db);
       }
     },
+
+    async upsertEventInvite(evt, inviteMessage) {
+      if (state.backendMode !== "supabase") {
+        throw new Error("Tính năng mời xác minh Gmail yêu cầu kết nối Supabase Cloud Online");
+      }
+      if (!state.auth || !state.auth.user) {
+        throw new Error("Vui lòng đăng nhập & xác minh Gmail trước khi tạo link mời");
+      }
+      const existingBundle = state.eventInvites.get(evt.id);
+      const nowIso = new Date().toISOString();
+      const hostName = state.profile.display_name || state.auth.user.name || state.auth.user.email.split("@")[0];
+
+      if (existingBundle && existingBundle.invite) {
+        const inv = existingBundle.invite;
+        const patch = {
+          host_name: hostName,
+          event_title: evt.title,
+          event_category: evt.category || "personal",
+          event_date: evt.event_date,
+          start_time: evt.start_time,
+          end_time: evt.end_time,
+          location: evt.location || "",
+          meeting_link: evt.meeting_link || "",
+          notes: evt.notes || "",
+          invite_message: (inviteMessage || "").trim(),
+          updated_at: nowIso,
+        };
+        const updated = await sbFetch(`rmt_event_invites?invite_code=eq.${encodeURIComponent(inv.invite_code)}`, {
+          method: "PATCH",
+          body: patch,
+          prefer: "return=representation",
+          useAuth: true,
+        });
+        const newInv = (updated && updated[0]) || { ...inv, ...patch };
+        return { invite: newInv, rsvps: existingBundle.rsvps || [] };
+      }
+
+      const inviteCode = slugify(evt.title);
+      const row = {
+        invite_code: inviteCode,
+        event_id: evt.id,
+        workspace_id: state.workspaceId,
+        host_user_id: state.auth.user.id,
+        host_email: state.auth.user.email.toLowerCase(),
+        host_name: hostName,
+        event_title: evt.title,
+        event_category: evt.category || "personal",
+        event_date: evt.event_date,
+        start_time: evt.start_time,
+        end_time: evt.end_time,
+        location: evt.location || "",
+        meeting_link: evt.meeting_link || "",
+        notes: evt.notes || "",
+        invite_message: (inviteMessage || "").trim(),
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const created = await sbFetch("rmt_event_invites", {
+        method: "POST",
+        body: row,
+        prefer: "return=representation",
+        useAuth: true,
+      });
+      return { invite: (created && created[0]) || row, rsvps: [] };
+    },
+
+    async getPublicEventInvite(code) {
+      if (state.backendMode !== "supabase") {
+        throw new Error("Link mời sự kiện yêu cầu kết nối Supabase Cloud Online");
+      }
+      const enc = encodeURIComponent(code);
+      const [invites, rsvps] = await Promise.all([
+        sbFetch(`rmt_event_invites?invite_code=eq.${enc}`),
+        sbFetch(`rmt_event_rsvps?invite_code=eq.${enc}&order=updated_at.desc`),
+      ]);
+      if (!invites || !invites.length) {
+        throw new Error("Không tìm thấy lời mời sự kiện này");
+      }
+      return { invite: invites[0], rsvps: rsvps || [] };
+    },
+
+    async submitEventRsvp(code, { status, guest_name, note }) {
+      if (state.backendMode !== "supabase") {
+        throw new Error("Xác nhận tham gia yêu cầu kết nối Supabase Cloud Online");
+      }
+      if (!state.auth || !state.auth.user) {
+        throw new Error("Bạn cần đăng nhập & xác minh Gmail trước khi xác nhận tham gia");
+      }
+      const nowIso = new Date().toISOString();
+      const email = state.auth.user.email.toLowerCase();
+      const row = {
+        id: `rsvp_${randomHex(8)}`,
+        invite_code: code,
+        guest_user_id: state.auth.user.id,
+        guest_email: email,
+        guest_name: (guest_name || state.auth.user.name || email.split("@")[0]).trim(),
+        guest_avatar: state.auth.user.avatar || "",
+        status,
+        note: (note || "").trim(),
+        updated_at: nowIso,
+      };
+      await sbFetch("rmt_event_rsvps?on_conflict=invite_code,guest_email", {
+        method: "POST",
+        body: row,
+        prefer: "resolution=merge-duplicates,return=minimal",
+        useAuth: true,
+      });
+      return await this.getPublicEventInvite(code);
+    },
   };
 
   // ---------- Toast, Audio & Clipboard ----------
@@ -1032,8 +1409,15 @@
     return `${getAppBaseUrl()}?poll=${encodeURIComponent(slug)}`;
   }
 
+  function buildShareInviteUrl(code) {
+    return `${getAppBaseUrl()}?invite=${encodeURIComponent(code)}`;
+  }
+
   function getRoute() {
     const params = new URLSearchParams(window.location.search);
+    const qInvite = params.get("invite");
+    if (qInvite) return { mode: "event_invite", code: qInvite.trim() };
+
     const qPoll = params.get("poll");
     if (qPoll) return { mode: "friend", slug: qPoll.trim() };
 
@@ -1053,12 +1437,21 @@
     handleRoute();
   }
 
+  function navigateToInvite(code) {
+    history.pushState({}, "", buildShareInviteUrl(code));
+    handleRoute();
+  }
+
   async function handleRoute() {
     const route = getRoute();
     const hostShell = document.getElementById("host-shell");
     const friendShell = document.getElementById("friend-shell");
 
-    if (route.mode === "friend") {
+    if (route.mode === "event_invite") {
+      hostShell.classList.add("hidden");
+      friendShell.classList.remove("hidden");
+      await loadPublicEventInvite(route.code);
+    } else if (route.mode === "friend") {
       hostShell.classList.add("hidden");
       friendShell.classList.remove("hidden");
       await loadFriendPoll(route.slug);
@@ -1120,6 +1513,12 @@
       state.profile = data.profile || state.profile;
       state.events = data.events || [];
       state.polls = data.polls || [];
+      state.eventInvites = new Map();
+      (data.eventInvites || []).forEach((bundle) => {
+        if (bundle && bundle.invite) {
+          state.eventInvites.set(bundle.invite.event_id, bundle);
+        }
+      });
       if (!state.selectedPollSlug || !state.polls.some((p) => p.slug === state.selectedPollSlug)) {
         state.selectedPollSlug = state.polls.length ? state.polls[0].slug : null;
       }
@@ -1132,6 +1531,7 @@
 
   function renderHostAll() {
     renderCloudStatus();
+    renderGmailAuthButton();
     renderHeaderProfile();
     renderSummaryStrip();
     renderWeekStrip();
@@ -1140,6 +1540,24 @@
     renderPollsSidebar();
     renderPollDetail();
     updateNotificationButton();
+  }
+
+  function renderGmailAuthButton() {
+    const btn = document.getElementById("btn-gmail-auth");
+    const icon = document.getElementById("gmail-icon");
+    const label = document.getElementById("gmail-label");
+    if (!btn) return;
+    if (state.auth && state.auth.user) {
+      btn.classList.add("gmail-verified");
+      icon.textContent = "✓";
+      label.textContent = state.auth.user.email;
+      btn.title = `Gmail đã xác minh: ${state.auth.user.email}`;
+    } else {
+      btn.classList.remove("gmail-verified");
+      icon.textContent = "📧";
+      label.textContent = "Đăng nhập Gmail";
+      btn.title = "Đăng nhập / Xác minh Gmail để mời bạn bè đi sự kiện";
+    }
   }
 
   function renderHeaderProfile() {
@@ -1280,6 +1698,13 @@
           ? { text: "Đã xong", cls: "countdown-past" }
           : formatCountdown(startDt, endDt);
 
+        const inviteBundle = state.eventInvites.get(evt.id);
+        const goingCount = inviteBundle ? inviteBundle.rsvps.filter((r) => r.status === "going").length : 0;
+        const totalRsvpCount = inviteBundle ? inviteBundle.rsvps.length : 0;
+        const inviteBadgeHtml = inviteBundle
+          ? `<span class="pill pill-free">💌 ${goingCount > 0 ? `${goingCount} bạn cùng đi` : `${totalRsvpCount} phản hồi`}</span>`
+          : "";
+
         return `
           <article class="event-card cat-${escapeHtml(evt.category)} ${evt.status === "done" ? "is-done" : ""}" data-id="${escapeHtml(evt.id)}">
             <div class="event-top">
@@ -1289,6 +1714,7 @@
                   <span class="pill ${cat.pillClass}">${cat.emoji} ${cat.label}</span>
                   <span class="pill tabular">📅 ${formatDateShort(evt.event_date)} · ${evt.start_time} – ${evt.end_time}</span>
                   <span class="pill">🔔 Nhắc trước ${evt.remind_before}p</span>
+                  ${inviteBadgeHtml}
                 </div>
               </div>
               <span class="countdown-pill ${cd.cls}">${cd.text}</span>
@@ -1301,6 +1727,9 @@
             ` : ""}
             ${evt.notes ? `<div class="event-notes">${escapeHtml(evt.notes)}</div>` : ""}
             <div class="event-actions">
+              <button type="button" class="btn btn-primary btn-xs" data-action="invite" data-id="${escapeHtml(evt.id)}">
+                💌 ${inviteBundle ? `Mời & Xem (${goingCount} đi cùng)` : "Mời bạn bè"}
+              </button>
               <button type="button" class="btn btn-soft btn-xs" data-action="toggle-done" data-id="${escapeHtml(evt.id)}">
                 ${evt.status === "done" ? "↩️ Mở lại" : "✅ Đánh dấu xong"}
               </button>
@@ -1319,7 +1748,9 @@
         const action = btn.dataset.action;
         const evt = state.events.find((e) => e.id === id);
         if (!evt) return;
-        if (action === "toggle-done") {
+        if (action === "invite") {
+          openEventInviteModal(evt);
+        } else if (action === "toggle-done") {
           const nextStatus = evt.status === "done" ? "upcoming" : "done";
           await Backend.updateEvent(id, { status: nextStatus });
           showToast(nextStatus === "done" ? "Đã hoàn thành lịch hẹn!" : "Đã mở lại lịch hẹn");
@@ -1766,9 +2197,586 @@
     document.getElementById("evt-location").value = evt ? evt.location : "";
     document.getElementById("evt-link").value = evt ? evt.meeting_link : "";
     document.getElementById("evt-notes").value = evt ? evt.notes : "";
+    const inviteBtn = document.getElementById("btn-modal-invite-event");
+    if (inviteBtn) {
+      inviteBtn.classList.toggle("hidden", !evt);
+    }
     updateEventConflictHint();
     modal.classList.remove("hidden");
     document.getElementById("evt-title").focus();
+  }
+
+  // ---------- Reusable Gmail Verification UI Widget ----------
+  const GOOGLE_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M23.52 12.27c0-.85-.08-1.68-.22-2.48H12v4.69h6.46a5.52 5.52 0 0 1-2.4 3.62v3.01h3.88c2.27-2.09 3.58-5.17 3.58-8.84z"/><path fill="#34A853" d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.88-3.01c-1.07.72-2.45 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.26v3.11A12 12 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.27 14.27a7.2 7.2 0 0 1 0-4.54V6.62H1.26a12 12 0 0 0 0 10.76l4.01-3.11z"/><path fill="#EA4335" d="M12 4.77c1.76 0 3.35.61 4.6 1.8l3.45-3.45C17.95 1.19 15.23 0 12 0A12 12 0 0 0 1.26 6.62l4.01 3.11c.95-2.85 3.6-4.96 6.73-4.96z"/></svg>`;
+
+  function renderGmailAuthBoxHtml(prefix, subtitle) {
+    const pending = state.otpPendingEmail;
+    return `
+      <div class="auth-gate-box" data-auth-box="${prefix}">
+        <div>
+          <strong style="font-size:15px;">🔐 Xác minh tài khoản Gmail</strong>
+          <p class="hint-text" style="margin-top:3px;">${escapeHtml(subtitle)}</p>
+        </div>
+
+        <button type="button" class="btn-google" data-google-login="${prefix}">
+          ${GOOGLE_SVG}
+          <span>Đăng nhập nhanh bằng Google (Gmail)</span>
+        </button>
+
+        <div class="auth-divider">hoặc xác minh ngay bằng mã 6 số gửi về Gmail</div>
+
+        <div class="form-group">
+          <label for="${prefix}-otp-email">Địa chỉ Gmail của bạn</label>
+          <div class="share-url-row">
+            <input type="email" id="${prefix}-otp-email" class="share-url-input" placeholder="tenban@gmail.com" value="${escapeHtml(pending)}" />
+            <button type="button" class="btn btn-primary btn-sm" data-send-otp="${prefix}">Gửi mã 6 số</button>
+          </div>
+        </div>
+
+        <div class="form-group ${pending ? "" : "hidden"}" id="${prefix}-otp-step2">
+          <label for="${prefix}-otp-code">Nhập mã xác minh 6 số trong hộp thư Gmail</label>
+          <div class="share-url-row">
+            <input type="text" id="${prefix}-otp-code" class="share-url-input tabular" inputmode="numeric" maxlength="8" placeholder="VD: 123456" />
+            <button type="button" class="btn btn-success btn-sm" data-verify-otp="${prefix}">✅ Xác minh</button>
+          </div>
+          <span class="hint-text">Kiểm tra hộp thư đến (hoặc mục Spam/Quảng cáo) của <strong>${escapeHtml(pending)}</strong>.</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindGmailAuthBox(rootEl, prefix, onVerified) {
+    rootEl.querySelector(`[data-google-login="${prefix}"]`)?.addEventListener("click", () => {
+      Auth.startGoogleLogin();
+    });
+
+    rootEl.querySelector(`[data-send-otp="${prefix}"]`)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const emailInput = rootEl.querySelector(`#${prefix}-otp-email`);
+      const email = (emailInput?.value || "").trim();
+      btn.disabled = true;
+      btn.textContent = "Đang gửi...";
+      try {
+        await Auth.sendGmailOtp(email);
+        showToast(`📧 Đã gửi mã 6 số tới ${email}!`);
+        if (onVerified) onVerified(false);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Gửi mã 6 số";
+      }
+    });
+
+    rootEl.querySelector(`[data-verify-otp="${prefix}"]`)?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const email = (rootEl.querySelector(`#${prefix}-otp-email`)?.value || state.otpPendingEmail || "").trim();
+      const code = (rootEl.querySelector(`#${prefix}-otp-code`)?.value || "").trim();
+      btn.disabled = true;
+      btn.textContent = "Đang xác minh...";
+      try {
+        const session = await Auth.verifyGmailOtp(email, code);
+        showToast(`✅ Đã xác minh Gmail: ${session.user.email}`);
+        renderGmailAuthButton();
+        if (onVerified) onVerified(true);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✅ Xác minh";
+      }
+    });
+  }
+
+  // ---------- Modal: Gmail Auth ----------
+  function openAuthModal() {
+    renderAuthModalBody();
+    document.getElementById("modal-auth").classList.remove("hidden");
+  }
+
+  function renderAuthModalBody() {
+    const body = document.getElementById("modal-auth-body");
+    if (state.auth && state.auth.user) {
+      const u = state.auth.user;
+      body.innerHTML = `
+        <div class="rsvp-guest-row" style="background:var(--free-soft);border-color:var(--free-border);">
+          <div class="rsvp-guest-info">
+            <div class="guest-avatar">${u.avatar ? `<img src="${escapeHtml(u.avatar)}" alt="" />` : escapeHtml((u.name || u.email).charAt(0).toUpperCase())}</div>
+            <div>
+              <div style="font-weight:800;">${escapeHtml(u.name)}</div>
+              <div style="font-size:12.5px;color:var(--free);font-weight:700;">✓ ${escapeHtml(u.email)}</div>
+            </div>
+          </div>
+          <span class="verified-badge">Đã xác minh</span>
+        </div>
+        <p class="hint-text">Tài khoản Gmail này sẽ hiển thị là <strong>Người mời đã xác minh</strong> khi bạn gửi lời mời sự kiện, hoặc dùng để xác nhận tham gia sự kiện từ bạn bè.</p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-auth-signout">Đăng xuất Gmail</button>
+          <button type="button" class="btn btn-primary btn-sm" data-close-auth="1">Đóng</button>
+        </div>
+      `;
+      body.querySelector("#btn-auth-signout")?.addEventListener("click", async () => {
+        await Auth.signOut();
+        renderGmailAuthButton();
+        renderAuthModalBody();
+        showToast("Đã đăng xuất Gmail");
+      });
+      body.querySelector("[data-close-auth]")?.addEventListener("click", () => {
+        document.getElementById("modal-auth").classList.add("hidden");
+      });
+      return;
+    }
+
+    body.innerHTML = renderGmailAuthBoxHtml(
+      "modal-auth",
+      "Đăng nhập Gmail để xác minh danh tính người mời và người tham gia sự kiện."
+    );
+    bindGmailAuthBox(body, "modal-auth", (verified) => {
+      renderAuthModalBody();
+      if (verified) {
+        document.getElementById("modal-auth").classList.add("hidden");
+        if (state.activeInviteEventId) {
+          const evt = state.events.find((e) => e.id === state.activeInviteEventId);
+          if (evt) openEventInviteModal(evt);
+        }
+      }
+    });
+  }
+
+  // ---------- Modal: Event Invite & Verified RSVP Manager (Host Side) ----------
+  async function openEventInviteModal(evt) {
+    state.activeInviteEventId = evt.id;
+    document.getElementById("modal-invite").classList.remove("hidden");
+    renderEventInviteModal(evt);
+  }
+
+  function renderRsvpStatusPill(status) {
+    if (status === "going") return `<span class="pill pill-free">✅ Cùng đi</span>`;
+    if (status === "maybe") return `<span class="pill pill-maybe">🤔 Có thể</span>`;
+    return `<span class="pill pill-danger">❌ Bận</span>`;
+  }
+
+  function renderEventInviteModal(evt) {
+    const body = document.getElementById("modal-invite-body");
+    const cat = CATEGORY_META[evt.category] || CATEGORY_META.personal;
+    const bundle = state.eventInvites.get(evt.id);
+    const invite = bundle ? bundle.invite : null;
+    const rsvps = bundle ? bundle.rsvps : [];
+
+    const eventSummaryHtml = `
+      <div class="slot-picker-box" style="padding:13px 15px;">
+        <div class="inline-actions">
+          <span class="pill ${cat.pillClass}">${cat.emoji} ${cat.label}</span>
+          <span class="pill tabular">📅 ${formatDateLabel(evt.event_date)} · ${evt.start_time} – ${evt.end_time}</span>
+        </div>
+        <div style="font-size:17px;font-weight:800;">${escapeHtml(evt.title)}</div>
+        ${evt.location ? `<div style="font-size:13px;color:var(--ink-secondary);">📍 ${escapeHtml(evt.location)}</div>` : ""}
+      </div>
+    `;
+
+    if (state.backendMode !== "supabase") {
+      body.innerHTML = `
+        ${eventSummaryHtml}
+        <div class="inline-alert">⚠️ Tính năng gửi link mời xác minh Gmail yêu cầu kết nối Supabase Cloud Online.</div>
+      `;
+      return;
+    }
+
+    if (!state.auth || !state.auth.user) {
+      body.innerHTML = `
+        ${eventSummaryHtml}
+        ${renderGmailAuthBoxHtml(
+          "host-inv",
+          "Để gửi link mời cho sự kiện này, bạn cần đăng nhập Gmail của mình để xác minh người mời trước."
+        )}
+      `;
+      bindGmailAuthBox(body, "host-inv", () => renderEventInviteModal(evt));
+      return;
+    }
+
+    const hostEmail = state.auth.user.email;
+    const defaultMsg = invite ? invite.invite_message : `Đi "${evt.title}" cùng mình nhé!`;
+    const shareUrl = invite ? buildShareInviteUrl(invite.invite_code) : "";
+    const goingCount = rsvps.filter((r) => r.status === "going").length;
+    const maybeCount = rsvps.filter((r) => r.status === "maybe").length;
+    const declinedCount = rsvps.filter((r) => r.status === "declined").length;
+
+    const rsvpListHtml = rsvps.length
+      ? rsvps
+          .map(
+            (r) => `
+              <div class="rsvp-guest-row">
+                <div class="rsvp-guest-info">
+                  <div class="guest-avatar">${r.guest_avatar ? `<img src="${escapeHtml(r.guest_avatar)}" alt="" />` : escapeHtml((r.guest_name || r.guest_email).charAt(0).toUpperCase())}</div>
+                  <div>
+                    <div style="font-weight:700;font-size:13.5px;">${escapeHtml(r.guest_name)}</div>
+                    <div style="font-size:12px;color:var(--free);font-weight:600;">✓ ${escapeHtml(r.guest_email)}</div>
+                    ${r.note ? `<div style="font-size:12px;color:var(--ink-muted);margin-top:2px;">"${escapeHtml(r.note)}"</div>` : ""}
+                  </div>
+                </div>
+                ${renderRsvpStatusPill(r.status)}
+              </div>
+            `
+          )
+          .join("")
+      : `<div class="hint-text" style="text-align:center;padding:12px;">Chưa có bạn bè nào xác nhận. Gửi link mời để bạn bè đăng nhập Gmail và bấm xác nhận nhé!</div>`;
+
+    body.innerHTML = `
+      ${eventSummaryHtml}
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span class="verified-badge">✓ Người mời đã xác minh: ${escapeHtml(hostEmail)}</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-invite-switch-gmail">Đổi Gmail</button>
+      </div>
+
+      <div class="form-group">
+        <label for="invite-msg-input">Lời nhắn gửi bạn bè</label>
+        <div class="share-url-row">
+          <input type="text" id="invite-msg-input" class="share-url-input" placeholder="VD: Đi Tiệc Tất Niên Vinalink cùng mình nhé!" value="${escapeHtml(defaultMsg)}" />
+          <button type="button" class="btn btn-primary btn-sm" id="btn-generate-invite-link">
+            ${invite ? "💾 Cập nhật lời mời" : "✨ Tạo link mời xác minh Gmail"}
+          </button>
+        </div>
+      </div>
+
+      ${
+        invite
+          ? `
+            <div class="share-box">
+              <div class="share-box-label">🔗 Link mời bạn bè xác nhận cùng đi (yêu cầu đăng nhập Gmail)</div>
+              <div class="share-url-row">
+                <input type="text" class="share-url-input" readonly value="${escapeHtml(shareUrl)}" />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-copy-invite-url">📋 Chép link</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-invite-zalo">💬 Chép tin Zalo</button>
+                <button type="button" class="btn btn-dark btn-sm" id="btn-preview-event-invite">👀 Mở trang mời</button>
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:14.5px;">Danh sách xác nhận (đã xác minh Gmail)</strong>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-rsvps">🔄 Làm mới</button>
+            </div>
+
+            <div class="rsvp-stats-grid">
+              <div class="rsvp-stat-box going">
+                <div class="rsvp-stat-num">${goingCount}</div>
+                <div class="rsvp-stat-lbl">✅ Cùng đi</div>
+              </div>
+              <div class="rsvp-stat-box maybe">
+                <div class="rsvp-stat-num">${maybeCount}</div>
+                <div class="rsvp-stat-lbl">🤔 Có thể</div>
+              </div>
+              <div class="rsvp-stat-box declined">
+                <div class="rsvp-stat-num">${declinedCount}</div>
+                <div class="rsvp-stat-lbl">❌ Bận</div>
+              </div>
+            </div>
+
+            <div class="rsvp-guest-list">${rsvpListHtml}</div>
+          `
+          : `<div class="hint-text">Bấm <strong>"✨ Tạo link mời xác minh Gmail"</strong> để lấy link gửi cho bạn bè qua Zalo/Messenger. Khi bạn bè mở link, họ sẽ đăng nhập Gmail của mình để xác nhận có cùng đi sự kiện này hay không.</div>`
+      }
+    `;
+
+    body.querySelector("#btn-invite-switch-gmail")?.addEventListener("click", openAuthModal);
+
+    body.querySelector("#btn-generate-invite-link")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const msg = body.querySelector("#invite-msg-input").value.trim();
+      btn.disabled = true;
+      try {
+        const res = await Backend.upsertEventInvite(evt, msg);
+        state.eventInvites.set(evt.id, res);
+        renderEventsList();
+        renderEventInviteModal(evt);
+        const url = buildShareInviteUrl(res.invite.invite_code);
+        copyText(url, "💌 Đã tạo & sao chép link mời sự kiện!");
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    if (invite) {
+      const zaloMsg =
+        `💌 Lời mời tham gia: ${evt.title}\n` +
+        `👤 Người mời: ${invite.host_name} (${invite.host_email})\n` +
+        `📅 ${formatDateLabel(evt.event_date)} · ${evt.start_time} – ${evt.end_time}\n` +
+        `${evt.location ? `📍 ${evt.location}\n` : ""}` +
+        `${invite.invite_message ? `💬 "${invite.invite_message}"\n` : ""}` +
+        `👉 Bấm link và đăng nhập Gmail để xác nhận đi cùng mình nhé:\n${shareUrl}`;
+
+      body.querySelector("#btn-copy-invite-url")?.addEventListener("click", () => copyText(shareUrl, "📋 Đã sao chép link mời sự kiện!"));
+      body.querySelector("#btn-copy-invite-zalo")?.addEventListener("click", () => copyText(zaloMsg, "💬 Đã chép lời mời Zalo kèm link!"));
+      body.querySelector("#btn-preview-event-invite")?.addEventListener("click", () => {
+        document.getElementById("modal-invite").classList.add("hidden");
+        navigateToInvite(invite.invite_code);
+      });
+      body.querySelector("#btn-refresh-rsvps")?.addEventListener("click", async () => {
+        await loadHostBootstrap();
+        const freshEvt = state.events.find((x) => x.id === evt.id) || evt;
+        renderEventInviteModal(freshEvt);
+        showToast("🔄 Đã cập nhật danh sách xác nhận!");
+      });
+    }
+  }
+
+  // ---------- Friend Public Event Invite Page (?invite=<code>) ----------
+  async function loadPublicEventInvite(code) {
+    const container = document.getElementById("friend-content");
+    container.innerHTML = `<div class="card empty-state"><div class="empty-icon">💌</div><div class="empty-title">Đang tải thiệp mời sự kiện...</div></div>`;
+    try {
+      const bundle = await Backend.getPublicEventInvite(code);
+      state.publicEventInvite = bundle;
+      state.rsvpSubmitted = false;
+      if (state.auth && state.auth.user) {
+        const mine = bundle.rsvps.find((r) => r.guest_email.toLowerCase() === state.auth.user.email.toLowerCase());
+        state.rsvpDraftStatus = mine ? mine.status : "going";
+      } else {
+        state.rsvpDraftStatus = "going";
+      }
+      renderPublicEventInvite();
+    } catch (err) {
+      container.innerHTML = `
+        <div class="card empty-state">
+          <div class="empty-icon">🔎</div>
+          <div class="empty-title">${escapeHtml(err.message)}</div>
+          <p>Link lời mời có thể đã bị xóa hoặc không tồn tại.</p>
+          <button type="button" class="btn btn-primary" style="margin-top:12px;" id="btn-inv-notfound-home">Về trang chủ</button>
+        </div>
+      `;
+      container.querySelector("#btn-inv-notfound-home")?.addEventListener("click", navigateToHost);
+    }
+  }
+
+  function renderPublicEventInvite() {
+    const bundle = state.publicEventInvite;
+    if (!bundle || !bundle.invite) return;
+    const { invite, rsvps } = bundle;
+    const container = document.getElementById("friend-content");
+    const cat = CATEGORY_META[invite.event_category] || CATEGORY_META.personal;
+
+    const startDt = parseISODate(invite.event_date);
+    const [sh, sm] = invite.start_time.split(":").map(Number);
+    startDt.setHours(sh || 0, sm || 0, 0, 0);
+    const cd = formatCountdown(startDt);
+
+    const goingList = rsvps.filter((r) => r.status === "going");
+    const maybeList = rsvps.filter((r) => r.status === "maybe");
+    const declinedList = rsvps.filter((r) => r.status === "declined");
+
+    const user = state.auth && state.auth.user ? state.auth.user : null;
+    const existingMine = user
+      ? rsvps.find((r) => r.guest_email.toLowerCase() === user.email.toLowerCase())
+      : null;
+
+    const heroHtml = `
+      <section class="invite-hero type-${escapeHtml(invite.event_category)}">
+        <div class="inline-actions">
+          <span class="pill ${cat.pillClass}">${cat.emoji} ${cat.label}</span>
+          <span class="verified-badge">✓ Lời mời xác minh Gmail</span>
+          <span class="countdown-pill ${cd.cls}">${cd.text}</span>
+        </div>
+        <h1 class="invite-title">${escapeHtml(invite.event_title)}</h1>
+        <div class="invite-meta-grid">
+          <div class="invite-meta-pill">👤 Người mời: <strong>${escapeHtml(invite.host_name)}</strong> (${escapeHtml(invite.host_email)})</div>
+          <div class="invite-meta-pill tabular">📅 ${formatDateLabel(invite.event_date)} · ${invite.start_time} – ${invite.end_time}</div>
+          ${invite.location ? `<div class="invite-meta-pill">📍 ${escapeHtml(invite.location)}</div>` : ""}
+          ${invite.meeting_link ? `<a class="invite-meta-pill" style="color:var(--online);" href="${escapeHtml(invite.meeting_link)}" target="_blank" rel="noopener">🔗 Link tham gia online</a>` : ""}
+        </div>
+        ${invite.invite_message ? `<div class="invite-note-quote">"${escapeHtml(invite.invite_message)}"</div>` : ""}
+        ${invite.notes ? `<div class="hint-text" style="margin-top:10px;">📝 ${escapeHtml(invite.notes)}</div>` : ""}
+      </section>
+    `;
+
+    let rsvpSectionHtml = "";
+    if (!user) {
+      rsvpSectionHtml = `
+        <section class="card">
+          ${renderGmailAuthBoxHtml(
+            "guest-rsvp",
+            `Đăng nhập Gmail của bạn để xác minh danh tính và xác nhận có cùng đi "${invite.event_title}" với ${invite.host_name} hay không.`
+          )}
+        </section>
+      `;
+    } else {
+      const displayNameVal = existingMine ? existingMine.guest_name : user.name;
+      const noteVal = existingMine ? existingMine.note : "";
+      const confirmedBanner =
+        state.rsvpSubmitted || existingMine
+          ? `
+            <div class="golden-banner ${state.rsvpDraftStatus === "declined" ? "confirmed" : ""}">
+              <div>
+                <div class="golden-kicker">${
+                  (existingMine?.status || state.rsvpDraftStatus) === "going"
+                    ? "🎉 BẠN ĐÃ XÁC NHẬN CÙNG ĐI!"
+                    : (existingMine?.status || state.rsvpDraftStatus) === "maybe"
+                    ? "🤔 BẠN ĐÃ CHỌN: CÓ THỂ ĐI"
+                    : "📌 BẠN ĐÃ BÁO BẬN"
+                }</div>
+                <div class="golden-sub">Đã xác minh bằng Gmail <strong>${escapeHtml(user.email)}</strong>. Bạn có thể thay đổi phản hồi bất cứ lúc nào bên dưới.</div>
+              </div>
+              <button type="button" class="btn btn-dark btn-sm" id="btn-guest-download-ics">📅 Lưu vào lịch (.ics)</button>
+            </div>
+          `
+          : "";
+
+      rsvpSectionHtml = `
+        ${confirmedBanner}
+        <form id="form-guest-rsvp" class="card" style="display:flex;flex-direction:column;gap:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <span class="verified-badge">✓ Đang xác nhận bằng: ${escapeHtml(user.email)}</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-guest-signout">Đổi Gmail khác</button>
+          </div>
+
+          <div>
+            <strong style="font-size:15px;">Bạn có cùng đi sự kiện này với ${escapeHtml(invite.host_name)} không?</strong>
+            <div class="rsvp-action-grid" style="margin-top:10px;">
+              <button type="button" class="rsvp-choice-card ${state.rsvpDraftStatus === "going" ? "active-going" : ""}" data-rsvp-status="going">
+                <span class="rsvp-emoji">✅</span>
+                <span>Có, mình cùng đi!</span>
+              </button>
+              <button type="button" class="rsvp-choice-card ${state.rsvpDraftStatus === "maybe" ? "active-maybe" : ""}" data-rsvp-status="maybe">
+                <span class="rsvp-emoji">🤔</span>
+                <span>Để mình xem thêm</span>
+              </button>
+              <button type="button" class="rsvp-choice-card ${state.rsvpDraftStatus === "declined" ? "active-declined" : ""}" data-rsvp-status="declined">
+                <span class="rsvp-emoji">❌</span>
+                <span>Tiếc quá, mình bận</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="rsvp-guest-name">Tên hiển thị của bạn *</label>
+              <input type="text" id="rsvp-guest-name" required value="${escapeHtml(displayNameVal)}" placeholder="VD: Minh Anh..." />
+            </div>
+            <div class="form-group">
+              <label for="rsvp-guest-note">Lời nhắn gửi ${escapeHtml(invite.host_name)} (tuỳ chọn)</label>
+              <input type="text" id="rsvp-guest-note" value="${escapeHtml(noteVal)}" placeholder="VD: Hẹn gặp lúc 9h ở sảnh nhé!" />
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:10px;padding-top:6px;border-top:1px solid var(--border);">
+            <button type="submit" class="btn btn-primary" id="btn-submit-rsvp">✅ Gửi xác nhận (đã xác minh Gmail)</button>
+          </div>
+        </form>
+      `;
+    }
+
+    const attendeesHtml = rsvps.length
+      ? rsvps
+          .map(
+            (r) => `
+              <div class="rsvp-guest-row">
+                <div class="rsvp-guest-info">
+                  <div class="guest-avatar">${r.guest_avatar ? `<img src="${escapeHtml(r.guest_avatar)}" alt="" />` : escapeHtml((r.guest_name || r.guest_email).charAt(0).toUpperCase())}</div>
+                  <div>
+                    <div style="font-weight:700;font-size:13.5px;">${escapeHtml(r.guest_name)}</div>
+                    <div style="font-size:12px;color:var(--free);font-weight:600;">✓ ${escapeHtml(r.guest_email)}</div>
+                    ${r.note ? `<div style="font-size:12px;color:var(--ink-muted);margin-top:2px;">"${escapeHtml(r.note)}"</div>` : ""}
+                  </div>
+                </div>
+                ${renderRsvpStatusPill(r.status)}
+              </div>
+            `
+          )
+          .join("")
+      : `<div class="hint-text" style="text-align:center;padding:12px;">Hãy là người đầu tiên xác nhận đi cùng ${escapeHtml(invite.host_name)} nhé!</div>`;
+
+    container.innerHTML = `
+      ${heroHtml}
+      ${rsvpSectionHtml}
+      <section class="card" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card-header-row" style="margin-bottom:0;">
+          <div>
+            <h2 class="section-title">Danh sách phản hồi (${rsvps.length})</h2>
+            <p class="section-sub">Tất cả phản hồi đều đã xác minh qua tài khoản Gmail</p>
+          </div>
+          <div class="inline-actions">
+            <span class="pill pill-free">✅ ${goingList.length} cùng đi</span>
+            <span class="pill pill-maybe">🤔 ${maybeList.length} có thể</span>
+            <span class="pill pill-danger">❌ ${declinedList.length} bận</span>
+          </div>
+        </div>
+        <div class="rsvp-guest-list">${attendeesHtml}</div>
+      </section>
+    `;
+
+    if (!user) {
+      bindGmailAuthBox(container, "guest-rsvp", (verified) => {
+        if (verified) loadPublicEventInvite(invite.invite_code);
+        else renderPublicEventInvite();
+      });
+    } else {
+      container.querySelector("#btn-guest-signout")?.addEventListener("click", async () => {
+        await Auth.signOut();
+        renderGmailAuthButton();
+        renderPublicEventInvite();
+        showToast("Đã đăng xuất Gmail");
+      });
+
+      container.querySelector("#btn-guest-download-ics")?.addEventListener("click", () => {
+        const desc = [
+          `Người mời: ${invite.host_name} (${invite.host_email})`,
+          invite.invite_message || "",
+          invite.notes || "",
+          invite.meeting_link ? `Link: ${invite.meeting_link}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        downloadIcs({
+          title: invite.event_title,
+          date: invite.event_date,
+          start: invite.start_time,
+          end: invite.end_time,
+          location: invite.location || invite.meeting_link,
+          description: desc,
+          filename: `${invite.invite_code}.ics`,
+          uid: `inv-${invite.invite_code}`,
+        });
+      });
+
+      container.querySelectorAll("[data-rsvp-status]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.rsvpDraftStatus = btn.dataset.rsvpStatus;
+          container.querySelectorAll("[data-rsvp-status]").forEach((b) => {
+            b.classList.remove("active-going", "active-maybe", "active-declined");
+          });
+          btn.classList.add(`active-${state.rsvpDraftStatus}`);
+        });
+      });
+
+      container.querySelector("#form-guest-rsvp")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = container.querySelector("#btn-submit-rsvp");
+        const guestName = container.querySelector("#rsvp-guest-name").value.trim();
+        const note = container.querySelector("#rsvp-guest-note").value.trim();
+        btn.disabled = true;
+        btn.textContent = "Đang gửi xác nhận...";
+        try {
+          const updated = await Backend.submitEventRsvp(invite.invite_code, {
+            status: state.rsvpDraftStatus,
+            guest_name: guestName,
+            note,
+          });
+          state.publicEventInvite = updated;
+          state.rsvpSubmitted = true;
+          showToast(
+            state.rsvpDraftStatus === "going"
+              ? "🎉 Đã xác nhận cùng đi sự kiện!"
+              : "✅ Đã gửi phản hồi của bạn!"
+          );
+          renderPublicEventInvite();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
   }
 
   function updateEventConflictHint() {
@@ -2402,7 +3410,15 @@
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
+    document.getElementById("btn-gmail-auth").addEventListener("click", openAuthModal);
     document.getElementById("btn-cloud-sync").addEventListener("click", openCloudModal);
+    document.getElementById("btn-modal-invite-event").addEventListener("click", () => {
+      const evtId = document.getElementById("evt-id").value;
+      const evt = state.events.find((e) => e.id === evtId);
+      if (!evt) return;
+      document.getElementById("modal-event").classList.add("hidden");
+      openEventInviteModal(evt);
+    });
     document.getElementById("btn-new-event").addEventListener("click", () => openEventModal());
     document.getElementById("btn-new-poll").addEventListener("click", () => openPollModal());
     document.getElementById("btn-sidebar-new-poll").addEventListener("click", () => openPollModal());
@@ -2649,6 +3665,9 @@
   async function boot() {
     bindGlobalEvents();
     await detectBackendMode();
+    if (state.backendMode === "supabase") {
+      await Auth.initFromUrlAndStorage();
+    }
     await handleRoute();
   }
 
