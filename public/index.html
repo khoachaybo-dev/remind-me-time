@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Remind Me Time — Nhắc Lịch Cá Nhân &amp; Hẹn Gặp Bạn Bè</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+  </div>
+
+  <!-- Host App Shell -->
+  <div id="host-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a href="./" class="brand" id="brand-home">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="2.2"/>
+              <path d="M12 7V12.2L15.4 14.2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-name">Remind Me Time</div>
+            <div class="brand-sub">Lịch cá nhân &amp; Hẹn bạn bè</div>
+          </div>
+        </a>
+
+        <nav class="nav-tabs" aria-label="Điều hướng chính">
+          <button type="button" class="nav-tab active" data-tab="schedule" id="tab-schedule">
+            <span class="tab-icon">🗓️</span>
+            <span>Lịch &amp; Nhắc hẹn</span>
+            <span class="tab-badge" id="badge-upcoming">0</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="polls" id="tab-polls">
+            <span class="tab-icon">☕</span>
+            <span>Hỏi lịch bạn bè</span>
+            <span class="tab-badge" id="badge-polls">0</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button type="button" class="icon-pill" id="btn-cloud-sync" title="Cài đặt đồng bộ Supabase cho GitHub Pages">
+            <span id="cloud-dot" class="status-dot"></span>
+            <span id="cloud-label" class="hide-sm">Đang kết nối...</span>
+          </button>
+          <button type="button" class="icon-pill" id="btn-notify-toggle" title="Bật thông báo nhắc lịch trên trình duyệt">
+            <span id="notify-icon">🔔</span>
+            <span id="notify-label" class="hide-sm">Thông báo</span>
+          </button>
+          <button type="button" class="icon-pill profile-pill" id="btn-profile" title="Đổi tên hiển thị của bạn">
+            <span class="avatar-dot" id="profile-initial">K</span>
+            <span id="profile-name" class="hide-sm">Khoa</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-new-event">+ Nhắc lịch</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-new-poll">+ Hỏi lịch bạn bè</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-container">
+      <!-- KPI / Next Reminder Strip -->
+      <section class="summary-strip" aria-label="Tổng quan nhanh">
+        <article class="summary-card">
+          <div class="summary-label">Hôm nay</div>
+          <div class="summary-value" id="stat-today-count">0 lịch</div>
+          <div class="summary-meta" id="stat-live-clock">--:--</div>
+        </article>
+        <article class="summary-card summary-card-accent">
+          <div class="summary-label">Nhắc hẹn kế tiếp</div>
+          <div class="summary-value truncate" id="stat-next-title">Chưa có lịch sắp tới</div>
+          <div class="summary-meta" id="stat-next-countdown">Thêm lịch cá nhân hoặc chốt hẹn với bạn bè</div>
+        </article>
+        <article class="summary-card">
+          <div class="summary-label">Link đang hỏi bạn bè</div>
+          <div class="summary-value" id="stat-open-polls">0 cuộc hẹn</div>
+          <div class="summary-meta" id="stat-total-responses">0 phản hồi đã nhận</div>
+        </article>
+      </section>
+
+      <!-- TAB 1: PERSONAL SCHEDULE & REMINDERS -->
+      <section id="view-schedule" class="view-section">
+        <!-- 7-Day Calendar Strip -->
+        <div class="card week-strip-card">
+          <div class="card-header-row">
+            <div>
+              <h2 class="section-title">Lịch cá nhân 7 ngày tới</h2>
+              <p class="section-sub">Chọn một ngày để xem khoảng rảnh trong ngày hoặc bấm thẳng giờ trống để rủ bạn bè</p>
+            </div>
+            <div class="inline-actions">
+              <button type="button" class="chip-btn active" id="btn-date-all">Tất cả sắp tới</button>
+              <button type="button" class="chip-btn" id="btn-date-today">Hôm nay</button>
+            </div>
+          </div>
+          <div class="week-strip" id="week-strip"></div>
+        </div>
+
+        <div class="schedule-grid">
+          <!-- Left: Agenda & Reminders List -->
+          <div class="card agenda-card">
+            <div class="card-header-row wrap">
+              <div>
+                <h2 class="section-title" id="agenda-heading">Danh sách lịch sắp tới</h2>
+                <p class="section-sub" id="agenda-sub">Tự động đếm ngược và báo nhắc trước giờ hẹn</p>
+              </div>
+              <div class="filter-pills" id="category-filters">
+                <button type="button" class="filter-pill active" data-cat="all">Tất cả</button>
+                <button type="button" class="filter-pill" data-cat="coffee">☕ Cà phê</button>
+                <button type="button" class="filter-pill" data-cat="online">💻 Họp online</button>
+                <button type="button" class="filter-pill" data-cat="personal">🔔 Cá nhân</button>
+                <button type="button" class="filter-pill" data-cat="work">💼 Công việc</button>
+                <button type="button" class="filter-pill" data-cat="done">✅ Đã xong</button>
+              </div>
+            </div>
+            <div id="events-list" class="events-list"></div>
+          </div>
+
+          <!-- Right: Day Free/Busy Visual Timeline -->
+          <aside class="card day-timeline-card">
+            <div class="card-header-row">
+              <div>
+                <h2 class="section-title">Giờ rảnh trong ngày</h2>
+                <p class="section-sub" id="timeline-date-label">Hôm nay</p>
+              </div>
+              <button type="button" class="btn btn-soft btn-xs" id="btn-propose-from-day">☕ Rủ bạn ngày này</button>
+            </div>
+            <div id="day-free-gaps" class="free-gaps-box"></div>
+            <div id="day-timeline" class="day-timeline"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 2: FRIEND AVAILABILITY POLLS -->
+      <section id="view-polls" class="view-section hidden">
+        <div class="polls-layout">
+          <!-- Left: Poll list -->
+          <aside class="card polls-sidebar">
+            <div class="card-header-row">
+              <div>
+                <h2 class="section-title">Các cuộc hẹn</h2>
+                <p class="section-sub">Gửi link để bạn bè chọn giờ rảnh</p>
+              </div>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-sidebar-new-poll">+ Tạo link</button>
+            </div>
+            <div id="polls-list" class="polls-list"></div>
+          </aside>
+
+          <!-- Right: Selected Poll Detail -->
+          <div id="poll-detail-pane" class="poll-detail-pane"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Friend Public View (/poll/<slug>) -->
+  <div id="friend-shell" class="friend-shell hidden">
+    <div class="friend-topbar">
+      <a href="./" class="brand brand-compact" id="friend-brand-link">
+        <div class="brand-mark small" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="2.2"/>
+            <path d="M12 7V12.2L15.4 14.2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <span class="brand-name">Remind Me Time</span>
+      </a>
+      <button type="button" class="btn btn-ghost btn-xs" id="btn-back-to-host">← Về lịch của tôi</button>
+    </div>
+    <main id="friend-content" class="friend-container"></main>
+  </div>
+
+  <!-- Modal: Add / Edit Personal Event -->
+  <div id="modal-event" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-event-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-event-title">Thêm lịch cá nhân &amp; nhắc hẹn</h3>
+        <button type="button" class="modal-close" data-close="modal-event" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-event" class="modal-body">
+        <input type="hidden" id="evt-id" />
+        <div class="form-group">
+          <label for="evt-title">Nội dung cần nhớ *</label>
+          <input type="text" id="evt-title" required placeholder="VD: Cà phê với Nam, Họp khách hàng, Uống thuốc..." />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="evt-category">Phân loại</label>
+            <select id="evt-category">
+              <option value="personal">🔔 Cá nhân</option>
+              <option value="coffee">☕ Hẹn cà phê</option>
+              <option value="online">💻 Họp online</option>
+              <option value="work">💼 Công việc</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="evt-remind">Nhắc trước</label>
+            <select id="evt-remind">
+              <option value="0">Đúng giờ</option>
+              <option value="5">5 phút trước</option>
+              <option value="15" selected>15 phút trước</option>
+              <option value="30">30 phút trước</option>
+              <option value="60">1 tiếng trước</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row form-row-3">
+          <div class="form-group">
+            <label for="evt-date">Ngày *</label>
+            <input type="date" id="evt-date" required />
+          </div>
+          <div class="form-group">
+            <label for="evt-start">Từ giờ *</label>
+            <input type="time" id="evt-start" required />
+          </div>
+          <div class="form-group">
+            <label for="evt-end">Đến giờ *</label>
+            <input type="time" id="evt-end" required />
+          </div>
+        </div>
+        <div id="evt-conflict-hint" class="inline-alert hidden"></div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="evt-location">Địa điểm (tuỳ chọn)</label>
+            <input type="text" id="evt-location" placeholder="VD: Highlands Nguyễn Huệ" />
+          </div>
+          <div class="form-group">
+            <label for="evt-link">Link họp online (tuỳ chọn)</label>
+            <input type="url" id="evt-link" placeholder="https://meet.google.com/..." />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="evt-notes">Ghi chú thêm</label>
+          <textarea id="evt-notes" rows="2" placeholder="Mang theo laptop, tài liệu..."></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="modal-event">Hủy</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-event">Lưu lịch nhắc</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create Meetup Poll ("Tạo link hỏi lịch bạn bè") -->
+  <div id="modal-poll" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-poll-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-poll-title">Tạo link hỏi lịch rảnh bạn bè</h3>
+          <p class="modal-sub">Chọn các khung giờ bạn rảnh — hệ thống tự đối chiếu lịch cá nhân để tránh trùng giờ</p>
+        </div>
+        <button type="button" class="modal-close" data-close="modal-poll" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-poll" class="modal-body">
+        <div class="type-selector" id="poll-type-selector">
+          <button type="button" class="type-option active" data-type="coffee">
+            <span class="type-emoji">☕</span>
+            <strong>Hẹn cà phê</strong>
+            <span>Gặp mặt trực tiếp</span>
+          </button>
+          <button type="button" class="type-option" data-type="online">
+            <span class="type-emoji">💻</span>
+            <strong>Họp online</strong>
+            <span>Google Meet / Zoom</span>
+          </button>
+          <button type="button" class="type-option" data-type="other">
+            <span class="type-emoji">🍜</span>
+            <strong>Ăn uống / Khác</strong>
+            <span>Tụ họp linh hoạt</span>
+          </button>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group flex-2">
+            <label for="poll-title">Tên cuộc hẹn *</label>
+            <input type="text" id="poll-title" required placeholder="VD: Hẹn cà phê cuối tuần, Họp online chốt kế hoạch..." />
+          </div>
+          <div class="form-group">
+            <label for="poll-duration">Thời lượng</label>
+            <select id="poll-duration">
+              <option value="30">30 phút</option>
+              <option value="45">45 phút</option>
+              <option value="60" selected>60 phút (1 tiếng)</option>
+              <option value="90">90 phút (1.5 tiếng)</option>
+              <option value="120">120 phút (2 tiếng)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="poll-location">Địa điểm / Nền tảng</label>
+            <input type="text" id="poll-location" placeholder="VD: Quán cà phê Quận 1 hoặc Google Meet" />
+          </div>
+          <div class="form-group">
+            <label for="poll-link">Link họp online (nếu có)</label>
+            <input type="url" id="poll-link" placeholder="https://meet.google.com/..." />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="poll-notes">Lời nhắn gửi bạn bè</label>
+          <input type="text" id="poll-notes" placeholder="VD: Mọi người tick vào các giờ rảnh giúp mình nha!" />
+        </div>
+
+        <!-- Smart Free-Slot Picker -->
+        <div class="slot-picker-box">
+          <div class="slot-picker-header">
+            <div>
+              <strong>1. Chọn ngày &amp; đề xuất khung giờ rảnh</strong>
+              <p class="hint-text">Các khung giờ trùng với lịch cá nhân của bạn sẽ được cảnh báo tự động</p>
+            </div>
+            <button type="button" class="btn btn-soft btn-xs" id="btn-auto-suggest-slots">✨ Tự đề xuất giờ tôi rảnh</button>
+          </div>
+
+          <div class="date-chips" id="poll-date-chips"></div>
+
+          <div class="time-grid-header">
+            <span id="picker-active-date-label">Khung giờ ngày ...</span>
+            <div class="legend-inline">
+              <span><i class="dot dot-free"></i> Bạn rảnh</span>
+              <span><i class="dot dot-busy"></i> Trùng lịch cá nhân</span>
+              <span><i class="dot dot-picked"></i> Đã chọn</span>
+            </div>
+          </div>
+          <div class="time-slots-grid" id="poll-time-grid"></div>
+
+          <div class="custom-slot-row">
+            <span class="custom-slot-label">Hoặc thêm giờ tùy chỉnh:</span>
+            <input type="date" id="custom-slot-date" />
+            <input type="time" id="custom-slot-start" value="17:30" />
+            <span>đến</span>
+            <input type="time" id="custom-slot-end" value="18:30" />
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-add-custom-slot">+ Thêm giờ</button>
+          </div>
+
+          <div class="selected-slots-wrap">
+            <div class="selected-slots-title">Khung giờ sẽ gửi cho bạn bè (<span id="selected-slots-count">0</span>):</div>
+            <div id="selected-slots-chips" class="selected-slots-chips"></div>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="poll-allow-friend-slots" checked />
+          <span>Cho phép bạn bè đề xuất thêm khung giờ khác nếu chưa tiện các giờ trên</span>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="modal-poll">Hủy</button>
+          <button type="submit" class="btn btn-primary" id="btn-create-poll">Tạo link hỏi lịch ngay</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Profile Settings -->
+  <div id="modal-profile" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-profile-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="modal-profile-title">Cài đặt cá nhân</h3>
+        <button type="button" class="modal-close" data-close="modal-profile" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-profile" class="modal-body">
+        <div class="form-group">
+          <label for="prof-name">Tên hiển thị khi gửi link mời bạn bè</label>
+          <input type="text" id="prof-name" required placeholder="VD: Khoa, Minh..." />
+        </div>
+        <div class="form-group">
+          <label for="prof-lead">Mặc định nhắc lịch trước</label>
+          <select id="prof-lead">
+            <option value="5">5 phút</option>
+            <option value="15">15 phút</option>
+            <option value="30">30 phút</option>
+            <option value="60">1 tiếng</option>
+          </select>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="modal-profile">Đóng</button>
+          <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Cloud Sync (Supabase + Device Sync Code) -->
+  <div id="modal-cloud" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-cloud-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-cloud-title">☁️ Đồng bộ Cloud (GitHub Pages + Supabase Free)</h3>
+          <p class="modal-sub">Kết nối Supabase miễn phí để link gửi bạn bè hoạt động real-time trên mọi điện thoại</p>
+        </div>
+        <button type="button" class="modal-close" data-close="modal-cloud" aria-label="Đóng">✕</button>
+      </div>
+      <form id="form-cloud" class="modal-body">
+        <div id="cloud-status-banner" class="inline-alert"></div>
+
+        <div class="form-group">
+          <label for="cloud-url">Supabase Project URL</label>
+          <input type="url" id="cloud-url" placeholder="https://xxxxxxxxxxxx.supabase.co" />
+        </div>
+        <div class="form-group">
+          <label for="cloud-key">Supabase Anon / Public Key</label>
+          <input type="text" id="cloud-key" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." />
+        </div>
+
+        <div class="inline-actions">
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-cloud-connect">☁️ Kiểm tra &amp; Kết nối</button>
+          <button type="button" class="btn btn-soft btn-sm" id="btn-copy-config-js">📋 Chép file config.js</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-cloud-disconnect">Ngắt kết nối</button>
+        </div>
+
+        <div class="slot-picker-box" style="margin-top:4px;">
+          <div>
+            <strong>📱 Mã đồng bộ lịch cá nhân giữa Máy tính &amp; Điện thoại</strong>
+            <p class="hint-text">Dán cùng mã này trên điện thoại để xem chung lịch nhắc &amp; các link hẹn của riêng bạn</p>
+          </div>
+          <div class="share-url-row">
+            <input type="text" id="cloud-workspace-id" class="share-url-input" placeholder="rmt_..." />
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-ws">📋 Chép mã</button>
+            <button type="button" class="btn btn-dark btn-xs" id="btn-apply-ws">Áp dụng mã</button>
+          </div>
+        </div>
+
+        <div class="hint-text" style="line-height:1.6;">
+          <strong>Hướng dẫn nhanh 3 bước:</strong><br/>
+          1. Tạo project free tại <strong>supabase.com</strong> → vào <em>SQL Editor</em> → chạy file <code>supabase_schema.sql</code>.<br/>
+          2. Vào <em>Project Settings → API</em>, lấy <strong>Project URL</strong> &amp; <strong>anon public key</strong> dán vào trên (hoặc vào file <code>public/config.js</code> trên GitHub để bạn bè tự động kết nối).<br/>
+          3. Push lên GitHub Pages là dùng miễn phí 24/7!
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Live Reminder Banner Stack -->
+  <div id="reminder-stack" class="reminder-stack" aria-live="assertive"></div>
+  <!-- Toast Notification -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
