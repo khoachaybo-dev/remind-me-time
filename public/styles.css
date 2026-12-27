@@ -1138,6 +1138,217 @@ a {
   border-top: 1px solid var(--border);
 }
 
+.modal-footer-between {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Gmail Auth & Event Invite RSVP UI */
+.icon-pill.gmail-verified {
+  background: var(--free-soft);
+  border-color: var(--free-border);
+  color: var(--free);
+}
+
+.verified-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--free-soft);
+  color: var(--free);
+  border: 1px solid var(--free-border);
+}
+
+.btn-google {
+  width: 100%;
+  background: #fff;
+  color: #1F1F1F;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 11px 16px;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  box-shadow: var(--shadow-sm);
+  transition: all 0.16s ease;
+}
+
+.btn-google:hover {
+  background: var(--surface-soft);
+  border-color: rgba(28, 25, 23, 0.28);
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+  margin: 4px 0;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.rsvp-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.rsvp-stat-box {
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  padding: 11px 12px;
+  text-align: center;
+  background: var(--bg);
+}
+
+.rsvp-stat-box.going { background: var(--free-soft); border-color: var(--free-border); color: var(--free); }
+.rsvp-stat-box.maybe { background: var(--maybe-soft); border-color: var(--maybe-border); color: var(--maybe); }
+.rsvp-stat-box.declined { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+
+.rsvp-stat-num {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+.rsvp-stat-lbl {
+  font-size: 11.5px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.rsvp-guest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rsvp-guest-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.rsvp-guest-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.guest-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--coffee-soft);
+  color: var(--coffee-dark);
+  font-weight: 800;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.guest-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.rsvp-action-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.rsvp-choice-card {
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  border-radius: 15px;
+  padding: 14px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-weight: 700;
+  font-size: 13.5px;
+  transition: all 0.16s ease;
+}
+
+.rsvp-choice-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+
+.rsvp-choice-card .rsvp-emoji {
+  font-size: 24px;
+}
+
+.rsvp-choice-card.active-going {
+  background: var(--free);
+  border-color: var(--free);
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(21, 128, 61, 0.28);
+}
+
+.rsvp-choice-card.active-maybe {
+  background: var(--maybe);
+  border-color: var(--maybe);
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(180, 83, 9, 0.25);
+}
+
+.rsvp-choice-card.active-declined {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(190, 18, 60, 0.25);
+}
+
+.auth-gate-box {
+  background: linear-gradient(135deg, #FFF8F3 0%, #FFFFFF 100%);
+  border: 1.5px dashed var(--coffee-border);
+  border-radius: 16px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .rsvp-action-grid,
+  .rsvp-stats-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Forms */
 .form-group {
   display: flex;
